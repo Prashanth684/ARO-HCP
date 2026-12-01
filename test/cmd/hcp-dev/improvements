@@ -1,0 +1,8 @@
+Its strongest benefit is separating infrastructure, HCP, and node-pool creation. That lets someone keep an HCP around, inspect intermediate states, and reproduce issues such as external auth without workers. Today, adapting an E2E test for each experiment is cumbersome.
+
+Reusing the framework gives it realistic request shapes and provisioning behavior. But that also brings weaknesses we’ve already encountered:
+
+- Heavy startup: even --help can trigger a substantial Go build.
+- Poor diagnostics: a timeout doesn’t distinguish credential acquisition, Azure validation, request submission, or operation polling.
+- Test-specific defaults: version selection, sizing, channels, and experimental tags can surprise someone expecting ordinary customer behavior.
+- Broad cleanup: cleanup removes customer infrastructure too. An explicit name such as delete-environment, alongside delete-cluster, would make the scope clearer.
