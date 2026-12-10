@@ -33,6 +33,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 
 	"github.com/Azure/ARO-HCP/test/pkg/filelock"
+	hcpsdk20270201 "github.com/Azure/ARO-HCP/test/sdk/v20270201/resourcemanager/redhatopenshifthcp/armredhatopenshifthcp"
 	"github.com/Azure/ARO-HCP/test/util/framework"
 )
 
@@ -49,7 +50,7 @@ type state struct {
 	Owner               string
 	InfrastructureReady bool
 	Cleaned             bool
-	Cluster             framework.ClusterParams20251223
+	Cluster             framework.ClusterParams20270201
 }
 
 func lockState(path string) (func(), error) {
@@ -84,7 +85,10 @@ func loadState(ctx context.Context, o options, initializing bool) (*state, error
 		if account.HomeTenantID != "" {
 			account.TenantID = account.HomeTenantID
 		}
-		*s = state{Schema: 1, SubscriptionID: account.ID, SubscriptionName: account.Name, TenantID: account.TenantID, Location: o.location, Frontend: o.frontend, Cluster: framework.ClusterParams20251223{ClusterName: o.cluster}}
+		*s = state{Schema: 1, SubscriptionID: account.ID, SubscriptionName: account.Name, TenantID: account.TenantID, Location: o.location, Frontend: o.frontend, Cluster: framework.ClusterParams20270201{ClusterName: o.cluster}}
+		if o.autoNode {
+			s.Cluster.AutoNodeMode = to.Ptr(hcpsdk20270201.AutoNodeModeEnabled)
+		}
 		s.Owner = uuid.NewString()
 		s.ResourceGroup = "hcp-dev-" + o.cluster + "-" + s.Owner[:8]
 		if err := saveState(o.stateFile, s); err != nil {
@@ -98,20 +102,27 @@ func loadState(ctx context.Context, o options, initializing bool) (*state, error
 	if s.Schema != 1 || s.SubscriptionID == "" || s.ResourceGroup == "" || s.Cluster.ClusterName == "" {
 		return nil, fmt.Errorf("invalid state file")
 	}
+	if initializing && o.autoNode && !autoNodeEnabled(s.Cluster) {
+		return nil, fmt.Errorf("this state was initialized without AutoNode; use a new --state file with create-infra --autonode")
+	}
 	if err := validateFrontend(s.Frontend); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-// createInfrastructure adapts CreateClusterCustomerResources20251223 from
-// test/util/framework/helpers_v20251223preview.go. It reuses that method's
+// createInfrastructure adapts CreateClusterCustomerResources20270201 from
+// test/util/framework/helpers_v20270201.go. It reuses that method's
 // templates, deployment helpers and output converters, saving intermediate state
 // so a later CLI invocation can resume without a Ginkgo test lifecycle.
 func createInfrastructure(ctx context.Context, tc *framework.DevelopmentContext, o options, s *state) error {
 	if s.InfrastructureReady {
 		fmt.Fprintln(os.Stderr, "Infrastructure already prepared.")
 		return nil
+	}
+	p, err := infrastructureParams(s, o)
+	if err != nil {
+		return err
 	}
 	resources, err := tc.GetARMResourcesClientFactory(ctx)
 	if err != nil {
@@ -132,11 +143,6 @@ func createInfrastructure(ctx context.Context, tc *framework.DevelopmentContext,
 			return err
 		}
 	}
-	p := framework.NewDefaultClusterParams20251223()
-	p.ClusterName, p.ManagedResourceGroupName, p.DisableSwift = s.Cluster.ClusterName, s.ResourceGroup+"-managed", false
-	if o.version != "" {
-		p.OpenshiftVersionId = o.version
-	}
 	s.Cluster = p
 	if err := saveState(o.stateFile, s); err != nil {
 		return err
@@ -150,7 +156,7 @@ func createInfrastructure(ctx context.Context, tc *framework.DevelopmentContext,
 	if err != nil {
 		return err
 	}
-	p, err = framework.PopulateClusterParamsFromCustomerInfraDeployment20251223(p, dep)
+	p, err = framework.PopulateClusterParamsFromCustomerInfraDeployment20270201(p, dep)
 	if err != nil {
 		return err
 	}
@@ -163,13 +169,18 @@ func createInfrastructure(ctx context.Context, tc *framework.DevelopmentContext,
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "Deploying managed identities and role assignments")
-	dep, err = tc.DeployManagedIdentities(ctx, p.ClusterName, framework.RBACScopeResourceGroup, framework.WithTemplateFromBytes(identities), framework.WithDeploymentName("hcp-dev-mi-"+s.Owner[:8]), framework.WithClusterResourceGroup(s.ResourceGroup), framework.WithParameters(map[string]interface{}{"nsgName": p.NsgName, "vnetName": p.VnetName, "subnetName": p.SubnetName, "keyVaultName": p.KeyVaultName}))
+	dep, err = tc.DeployManagedIdentities(ctx, p.ClusterName, framework.RBACScopeResourceGroup, framework.WithTemplateFromBytes(identities), framework.WithDeploymentName("hcp-dev-mi-"+s.Owner[:8]), framework.WithClusterResourceGroup(s.ResourceGroup), framework.WithParameters(identityParameters(p)))
 	if err != nil {
 		return err
 	}
-	s.Cluster, err = framework.PopulateClusterParamsFromManagedIdentitiesDeployment20251223(p, dep)
+	s.Cluster, err = framework.PopulateClusterParamsFromManagedIdentitiesDeployment20270201(p, dep)
 	if err != nil {
 		return err
+	}
+	if autoNodeEnabled(s.Cluster) {
+		if err := validateAutoNodeIdentity(s.Cluster); err != nil {
+			return err
+		}
 	}
 	s.InfrastructureReady = true
 	return saveState(o.stateFile, s)

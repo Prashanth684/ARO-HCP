@@ -39,6 +39,7 @@ type options struct {
 	replicas                                                             int
 	timeout                                                              time.Duration
 	dryRun                                                               bool
+	autoNode                                                             bool
 }
 
 func main() {
@@ -72,6 +73,7 @@ func run(ctx context.Context, args []string) error {
 	f.StringVar(&o.input, "file", "", "editable ARM resource JSON for create-cluster/create-nodepool")
 	f.DurationVar(&o.timeout, "timeout", 90*time.Minute, "overall command timeout")
 	f.BoolVar(&o.dryRun, "dry-run", false, "print a create-cluster/create-nodepool ARM request without submitting it")
+	f.BoolVar(&o.autoNode, "autonode", false, "enable AutoNode when preparing new infrastructure (create-infra only; defaults OpenShift to 4.22)")
 	if err := f.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -87,6 +89,10 @@ func run(ctx context.Context, args []string) error {
 	if o.dryRun && command != "create-cluster" && command != "create-nodepool" {
 		return fmt.Errorf("--dry-run applies only to create-cluster and create-nodepool")
 	}
+	if o.autoNode && command != "create-infra" {
+		return fmt.Errorf("--autonode must be selected during create-infra so its identity and role assignments are provisioned")
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
 	unlock, err := lockState(o.stateFile)
@@ -112,6 +118,14 @@ func run(ctx context.Context, args []string) error {
 		}
 		return fmt.Errorf("state is marked cleaned; use a new state file")
 	}
+	// Inspect saved cluster requests without Azure credentials or subscription mutation.
+	if command == "create-cluster" && o.dryRun {
+		_, body, err := clusterRequest(s, o)
+		if err != nil {
+			return err
+		}
+		return printJSON(body)
+	}
 	if command == "cleanup" {
 		fmt.Fprintf(os.Stderr, "Target subscription: %s\nFrontend: %s\nCluster: %s/%s\n", s.SubscriptionID, s.Frontend, s.ResourceGroup, s.Cluster.ClusterName)
 		fmt.Fprintln(os.Stderr, "Delete all RP clusters in this helper-owned customer group, then the customer group using standard framework cleanup.")
@@ -135,27 +149,12 @@ func run(ctx context.Context, args []string) error {
 	if command == "create-infra" {
 		return createInfrastructure(ctx, tc, o, s)
 	}
-	// Request building/waiting reuses test/util/framework/helpers_v20251223preview.go,
-	// as in test/e2e/cluster_create_hypershift_presubmit.go.
+	// All operations use the 2027 API, including reads of clusters created by
+	// older helper versions. Only this API exposes the typed AutoNode field.
 	if command == "create-cluster" {
-		if !s.InfrastructureReady {
-			return fmt.Errorf("run create-infra first")
-		}
-		p := s.Cluster
-		if o.version != "" {
-			p.OpenshiftVersionId = o.version
-		}
-		body, err := framework.BuildHCPClusterFromParams20251223(p, s.Location, nil)
+		p, body, err := clusterRequest(s, o)
 		if err != nil {
 			return err
-		}
-		if o.input != "" {
-			if err := readJSON(o.input, &body); err != nil {
-				return err
-			}
-		}
-		if o.dryRun {
-			return printJSON(body)
 		}
 		s.Cluster = p
 		if err := saveState(o.stateFile, s); err != nil {
@@ -164,14 +163,21 @@ func run(ctx context.Context, args []string) error {
 		if err := registerSubscription(ctx, s); err != nil {
 			return err
 		}
-		factory, err := tc.Get20251223ClientFactory(ctx)
+		factory, err := tc.Get20270201ClientFactory(ctx)
 		if err != nil {
 			return err
 		}
-		_, err = framework.CreateHCPClusterAndWait20251223(ctx, logr.Discard(), factory.NewHcpOpenShiftClustersClient(), s.ResourceGroup, p.ClusterName, body, o.timeout)
-		return err
+		created, err := framework.CreateHCPClusterAndWait20270201(ctx, logr.Discard(), factory.NewHcpOpenShiftClustersClient(), s.ResourceGroup, p.ClusterName, body, o.timeout)
+		if err != nil {
+			return err
+		}
+		if autoNodeEnabled(p) && (created == nil || created.Properties == nil || !autoNodeModeEnabled(created.Properties.AutoNode)) {
+			return fmt.Errorf("cluster was created but AutoNode did not round-trip as Enabled; check ExperimentalReleaseFeatures registration and the deployed frontend")
+		}
+		fmt.Fprintln(os.Stderr, "Cluster created. No worker node pool was created; obtain the guest kubeconfig to continue manually.")
+		return nil
 	}
-	factory, err := tc.Get20251223ClientFactory(ctx)
+	factory, err := tc.Get20270201ClientFactory(ctx)
 	if err != nil {
 		return err
 	}
@@ -189,16 +195,16 @@ func run(ctx context.Context, args []string) error {
 		}
 		return printJSON(resp.NodePool)
 	case "create-nodepool":
-		// Same builder and SDK poller used by CreateNodePoolFromParam20251223.
+		// Same builder and SDK poller used by CreateNodePoolFromParam20270201.
 		if o.replicas < 0 || int64(o.replicas) > 2147483647 {
 			return fmt.Errorf("replicas must be a nonnegative int32")
 		}
-		p := framework.NewDefaultNodePoolParams20251223()
+		p := framework.NewDefaultNodePoolParams20270201()
 		p.NodePoolName, p.ClusterName, p.VMSize, p.Replicas = o.name, s.Cluster.ClusterName, o.vmSize, int32(o.replicas)
 		if o.version != "" {
 			p.OpenshiftVersionId = o.version
 		}
-		body := framework.BuildNodePoolFromParams20251223(p, s.Location)
+		body := framework.BuildNodePoolFromParams20270201(p, s.Location)
 		if o.input != "" {
 			if err := readJSON(o.input, &body); err != nil {
 				return err
@@ -207,7 +213,7 @@ func run(ctx context.Context, args []string) error {
 		if o.dryRun {
 			return printJSON(body)
 		}
-		_, err := framework.CreateNodePoolAndWait20251223(ctx, factory.NewNodePoolsClient(), s.ResourceGroup, s.Cluster.ClusterName, o.name, body, o.timeout)
+		_, err := framework.CreateNodePoolAndWait20270201(ctx, factory.NewNodePoolsClient(), s.ResourceGroup, s.Cluster.ClusterName, o.name, body, o.timeout)
 		return err
 	case "delete-nodepool":
 		poller, err := factory.NewNodePoolsClient().BeginDelete(ctx, s.ResourceGroup, s.Cluster.ClusterName, o.name, nil)

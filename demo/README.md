@@ -1,7 +1,7 @@
 # Create an HCP
 
 For a personal environment created with `make personal-dev-env`, use the
-[staged personal-frontend helper](personal-frontend.md) to create infrastructure,
+[staged personal-frontend helper](../test/cmd/hcp-dev/README.md) to create infrastructure,
 the hosted cluster, and node pools independently, then clean them up later.
 The ARM/Bicep script below targets the registered Azure service, not your
 port-forwarded personal frontend.
